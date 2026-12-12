@@ -29,11 +29,37 @@ type segmento struct {
 	sackado   bool // o receptor avisou (via SACK) que já tem esse pacote
 }
 
+// Resultado guarda as medidas de uma transferência (lado do emissor).
+type Resultado struct {
+	Bytes          int
+	Duracao        time.Duration
+	Enviados       int           // pacotes de dados enviados (incluindo retransmissões)
+	Retransmissoes int           // quantos desses foram retransmissões
+	RTTMedio       time.Duration // média das amostras de RTT
+	RTTMin         time.Duration
+	RTTMax         time.Duration
+	Hash           string // SHA-256 do arquivo enviado
+}
+
+// Vazao devolve o throughput em MB/s (1 MB = 10^6 bytes).
+func (r Resultado) Vazao() float64 {
+	return float64(r.Bytes) / r.Duracao.Seconds() / 1e6
+}
+
+// TaxaPerda estima a perda: retransmissões / pacotes enviados (em %).
+func (r Resultado) TaxaPerda() float64 {
+	if r.Enviados == 0 {
+		return 0
+	}
+	return 100 * float64(r.Retransmissoes) / float64(r.Enviados)
+}
+
 // EnviarArquivo envia o conteúdo para o destino usando janela deslizante com SACK.
 //
 // O segmento 0 leva os metadados: "tamanho\nhash-sha256".
 // Os segmentos 1..N levam o arquivo em pedaços de MSS bytes.
-func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, conteudo []byte) error {
+func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, conteudo []byte) (Resultado, error) {
+	var r Resultado
 	hash := sha256.Sum256(conteudo)
 	meta := fmt.Sprintf("%d\n%x", len(conteudo), hash)
 
@@ -53,6 +79,8 @@ func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, conteudo []byte) err
 	ultimaResposta := time.Now()
 	inicio := time.Now()
 	enviados, retransmissoes := 0, 0
+	var somaRTT time.Duration
+	amostrasRTT := 0
 
 	// medirRTT usa o tempo entre o envio e a confirmação de um pacote.
 	// Só vale para pacotes que NÃO foram retransmitidos (algoritmo de Karn),
@@ -62,6 +90,14 @@ func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, conteudo []byte) err
 			return
 		}
 		amostra := time.Since(s.enviadoEm)
+		// estatísticas para o relatório
+		somaRTT += amostra
+		amostrasRTT++
+		if r.RTTMin == 0 || amostra < r.RTTMin {
+			r.RTTMin = amostra
+		}
+		r.RTTMax = max(r.RTTMax, amostra)
+
 		if rtt == 0 {
 			rtt = amostra
 		} else {
@@ -96,7 +132,7 @@ func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, conteudo []byte) err
 			if errors.Is(err, ErrCorrompido) {
 				fmt.Println("aviso:", err)
 			} else {
-				return err
+				return r, err
 			}
 		}
 		if err == nil && !MesmoEndereco(origem, destino) {
@@ -141,14 +177,22 @@ func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, conteudo []byte) err
 		}
 
 		if time.Since(ultimaResposta) > TempoMaxSemResposta {
-			return errors.New("falha de comunicação: o outro lado parou de responder")
+			return r, errors.New("falha de comunicação: o outro lado parou de responder")
 		}
 	}
 
-	duracao := time.Since(inicio).Seconds()
-	fmt.Printf("Envio concluído: %d bytes em %.2fs (%.2f MB/s) | pacotes enviados: %d | retransmissões: %d | RTT: %v\n",
-		len(conteudo), duracao, float64(len(conteudo))/duracao/1e6, enviados, retransmissoes, rtt.Round(time.Millisecond))
-	return nil
+	r.Bytes = len(conteudo)
+	r.Duracao = time.Since(inicio)
+	r.Enviados = enviados
+	r.Retransmissoes = retransmissoes
+	r.Hash = fmt.Sprintf("%x", hash)
+	if amostrasRTT > 0 {
+		r.RTTMedio = somaRTT / time.Duration(amostrasRTT)
+	}
+	fmt.Printf("Envio concluído: %d bytes em %.2fs (%.2f MB/s) | pacotes: %d | retransmissões: %d (%.2f%%) | RTT médio: %v (mín %v, máx %v)\n",
+		r.Bytes, r.Duracao.Seconds(), r.Vazao(), r.Enviados, r.Retransmissoes, r.TaxaPerda(),
+		r.RTTMedio.Round(time.Millisecond), r.RTTMin.Round(time.Millisecond), r.RTTMax.Round(time.Millisecond))
+	return r, nil
 }
 
 // ReceberArquivo recebe um arquivo enviado por EnviarArquivo.

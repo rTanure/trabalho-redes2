@@ -2,3 +2,8 @@ bin/
 downloads/
 arquivos/
 demo/
+experimentos/resultados/arquivos/
+experimentos/resultados/downloads/
+RELATORIO.md
+experimentos/
+wireshark/

@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,8 @@ const ajuda = `Comandos:
 
 func main() {
 	servidores := flag.String("servidores", "127.0.0.1:9000", "lista de servidores separados por vírgula")
+	url := flag.String("url", "", "nome DNS dos servidores (ex.: servidores.grupo.com); usa todos os IPs do nome")
+	porta := flag.Int("porta", 9000, "porta UDP dos servidores encontrados pelo DNS")
 	senhaFlag := flag.String("senha", "", "senha (se não informar, o cliente pergunta)")
 	pasta := flag.String("pasta", "downloads", "pasta onde salvar os downloads")
 	flag.IntVar(&protocolo.Janela, "janela", 64, "tamanho da janela de envio (pacotes)")
@@ -40,8 +43,22 @@ func main() {
 
 	entrada := bufio.NewScanner(os.Stdin)
 
-	// 1) Mini-CDN: escolhe o servidor com menor RTT
-	servidor, err := escolherServidor(strings.Split(*servidores, ","))
+	// 1) Monta a lista de servidores candidatos:
+	//    -url sozinha usa só a lista da URL; -servidores junto soma as duas.
+	var candidatos []string
+	if *url != "" {
+		lista, err := buscarServidores(*url, *porta)
+		if err != nil {
+			log.Fatal(err)
+		}
+		candidatos = append(candidatos, lista...)
+	}
+	if *url == "" || flagInformada("servidores") {
+		candidatos = append(candidatos, strings.Split(*servidores, ",")...)
+	}
+
+	// 2) Mini-CDN: escolhe o servidor com menor RTT
+	servidor, err := escolherServidor(candidatos)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -53,13 +70,13 @@ func main() {
 	defer conn.Close()
 	conn.SetReadBuffer(4 * 1024 * 1024) // evita descarte de pacotes em rajadas
 
-	// 2) Login: pede a senha (até 3 tentativas)
+	// 3) Login: pede a senha (até 3 tentativas)
 	if err := login(conn, servidor, *senhaFlag, entrada); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("Conectado em", servidor, "- digite help para ver os comandos")
 
-	// 3) Prompt de comandos
+	// 4) Prompt de comandos
 	for {
 		fmt.Printf("%s> ", servidor)
 		if !entrada.Scan() {
@@ -173,7 +190,8 @@ func enviar(conn *net.UDPConn, servidor *net.UDPAddr, caminho string) error {
 	if resp.Tipo != protocolo.TipoResposta {
 		return errors.New("servidor recusou o upload")
 	}
-	return protocolo.EnviarArquivo(conn, servidor, conteudo)
+	_, err = protocolo.EnviarArquivo(conn, servidor, conteudo)
+	return err
 }
 
 // requisicao envia um pedido e espera a resposta.
@@ -205,6 +223,50 @@ func requisicao(conn *net.UDPConn, servidor *net.UDPAddr, pedido protocolo.Pacot
 		fmt.Printf("sem resposta, tentando de novo (%d/5)...\n", tentativa)
 	}
 	return protocolo.Pacote{}, errors.New("falha de comunicação: servidor não respondeu")
+}
+
+// buscarServidores consulta o DNS e devolve um "ip:porta" para cada IP do nome.
+//
+// Um nome DNS pode ter vários registros A/AAAA, um para cada servidor.
+// É assim que as CDNs fazem o mapeamento: o DNS diz quais réplicas existem
+// e o cliente (aqui, pelo RTT) escolhe a melhor.
+//
+// Aceita "nome", "nome:porta" ou até "http://nome/..." (usa só o nome).
+func buscarServidores(nome string, porta int) ([]string, error) {
+	// tira "http://" e o caminho, se vierem
+	if i := strings.Index(nome, "://"); i >= 0 {
+		nome = nome[i+3:]
+	}
+	nome, _, _ = strings.Cut(nome, "/")
+
+	// porta: a do nome (nome:porta) ou a da flag -porta
+	host, portaTxt, err := net.SplitHostPort(nome)
+	if err != nil {
+		host, portaTxt = nome, strconv.Itoa(porta)
+	}
+
+	ips, err := net.LookupHost(host) // consulta DNS (registros A e AAAA)
+	if err != nil {
+		return nil, fmt.Errorf("falha na consulta DNS de %s: %v", host, err)
+	}
+
+	var lista []string
+	for _, ip := range ips {
+		lista = append(lista, net.JoinHostPort(ip, portaTxt))
+	}
+	fmt.Printf("DNS %s -> %s\n", host, strings.Join(ips, ", "))
+	return lista, nil
+}
+
+// flagInformada diz se o usuário passou a flag na linha de comando.
+func flagInformada(nome string) bool {
+	informada := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == nome {
+			informada = true
+		}
+	})
+	return informada
 }
 
 // escolherServidor mede o RTT de cada servidor e devolve o mais rápido.

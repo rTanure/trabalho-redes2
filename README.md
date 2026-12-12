@@ -59,13 +59,12 @@ em pacotes (padrão 64). Cada lado usa a sua janela quando é ele que envia.
 
 | flag      | padrão | significado                                                        |
 |-----------|--------|--------------------------------------------------------------------|
-| `-perda`  | 0      | perda total; metade na entrada e metade na saída (`0.05` = 2,5% + 2,5%) |
+| `-perda`  | 0      | perda em cada sentido (`0.05` = 5% dos pacotes que saem e 5% dos que entram) |
 | `-rtt`    | 0      | RTT extra; metade antes de enviar e metade antes de entregar à aplicação |
 | `-jitter` | 0      | variação aleatória do atraso (±jitter/2 em cada sentido)          |
 
 Os pacotes ficam num buffer FIFO pelo tempo do atraso (`protocolo/emulador.go`),
-então o jitter não reordena os pacotes. Como os ACKs são cumulativos, perder ACK
-quase não afeta a transferência: com `-perda 0.05`, os **dados** perdem ~2,5%.
+então o jitter não reordena os pacotes.
 
 Cenários do enunciado (rodar um de cada vez):
 
@@ -150,6 +149,21 @@ Servidor escolhido: 10.0.0.5:9000 (menor RTT: 1.2ms)
 
 É a mesma ideia do mapeamento das CDNs: mandar o cliente para a réplica
 mais próxima (menor atraso).
+
+**Servidores pelo DNS.** Em vez de digitar os endereços, o cliente pode
+consultar um nome DNS. Cada registro A/AAAA do nome é um servidor, como no
+mapeamento das CDNs:
+
+```bash
+./bin/cliente -url servidores.meugrupo.com            # porta 9000 (padrão)
+./bin/cliente -url servidores.meugrupo.com -porta 9100
+./bin/cliente -url servidores.meugrupo.com:9100       # mesma coisa
+```
+
+Para isso, o domínio precisa ter um registro A para o IP de cada servidor
+(ex.: no painel DNS do domínio, dois registros A com o mesmo nome).
+Teste local: `-url localhost` (o nome resolve para 127.0.0.1 e ::1).
+Se `-servidores` também for informado, as duas listas são somadas.
 
 ## Limitações
 - O servidor atende um cliente por vez. Quem chegar durante uma

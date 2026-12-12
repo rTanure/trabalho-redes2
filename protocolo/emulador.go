@@ -5,14 +5,15 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"sync/atomic"
 	"time"
 )
 
 // Emulador de rede: simula perda, latência e jitter dentro da aplicação.
 // Só o servidor liga o emulador (flags -perda, -rtt e -jitter).
 //
-//   - Perda: metade aplicada na saída e metade na entrada.
-//     Ex.: -perda 0.05 descarta 2,5% dos pacotes enviados e 2,5% dos recebidos.
+//   - Perda: aplicada nos dois sentidos.
+//     Ex.: -perda 0.05 descarta 5% dos pacotes enviados e 5% dos recebidos.
 //   - Latência: metade do RTT na saída e metade na entrada.
 //     Ex.: -rtt 100ms segura cada pacote 50ms antes de enviar
 //     e 50ms depois de receber (antes de entregar para a aplicação).
@@ -26,13 +27,43 @@ import (
 //	entrada: socket -> [fila de entrada] -> espera o atraso -> [prontos] -> Ler
 type emulador struct {
 	conn   *net.UDPConn
-	perda  float64       // perda total (dividida entre entrada e saída)
+	perda  float64       // probabilidade de perda em cada sentido
 	atraso time.Duration // atraso de cada sentido (rtt/2)
 	jitter time.Duration // variação de cada sentido (jitter/2)
 
 	filaSaida   chan pacoteAtrasado
 	filaEntrada chan pacoteAtrasado
 	prontos     chan pacoteAtrasado // pacotes que já cumpriram o atraso de entrada
+
+	// contadores (atomic porque são usados por goroutines diferentes)
+	totalSaida, perdidosSaida     atomic.Int64
+	totalEntrada, perdidosEntrada atomic.Int64
+}
+
+// ZerarContadoresEmulador zera os contadores de pacotes (antes de cada medição).
+func ZerarContadoresEmulador() {
+	if emu == nil {
+		return
+	}
+	emu.totalSaida.Store(0)
+	emu.perdidosSaida.Store(0)
+	emu.totalEntrada.Store(0)
+	emu.perdidosEntrada.Store(0)
+}
+
+// PerdaRealEmulador devolve a % de pacotes que o emulador realmente descartou
+// na saída e na entrada desde a última vez que os contadores foram zerados.
+func PerdaRealEmulador() (saida, entrada float64) {
+	if emu == nil {
+		return 0, 0
+	}
+	if t := emu.totalSaida.Load(); t > 0 {
+		saida = 100 * float64(emu.perdidosSaida.Load()) / float64(t)
+	}
+	if t := emu.totalEntrada.Load(); t > 0 {
+		entrada = 100 * float64(emu.perdidosEntrada.Load()) / float64(t)
+	}
+	return saida, entrada
 }
 
 type pacoteAtrasado struct {
@@ -71,13 +102,13 @@ func IniciarEmulador(conn *net.UDPConn, perda float64, rtt, jitter time.Duration
 	})
 
 	emu = e
-	fmt.Printf("Emulador de rede: perda %.1f%% (%.2f%% entrada + %.2f%% saída), RTT +%v, jitter ±%v\n",
-		perda*100, perda*50, perda*50, rtt, jitter)
+	fmt.Printf("Emulador de rede: perda %.1f%% em cada sentido, RTT +%v, jitter ±%v\n",
+		perda*100, rtt, jitter)
 }
 
-// perdeu sorteia se o pacote deve ser descartado (metade da perda total).
+// perdeu sorteia se o pacote deve ser descartado.
 func (e *emulador) perdeu() bool {
-	return rand.Float64() < e.perda/2
+	return rand.Float64() < e.perda
 }
 
 // quandoLiberar calcula até quando o pacote fica no buffer: agora + atraso ± jitter.
@@ -95,7 +126,9 @@ func (e *emulador) quandoLiberar() time.Time {
 
 // enviar é chamado no lugar do WriteToUDP quando o emulador está ligado.
 func (e *emulador) enviar(dados []byte, destino *net.UDPAddr) {
+	e.totalSaida.Add(1)
 	if e.perdeu() {
+		e.perdidosSaida.Add(1)
 		return // perdido na saída
 	}
 	e.filaSaida <- pacoteAtrasado{dados, destino, e.quandoLiberar()}
@@ -109,7 +142,9 @@ func (e *emulador) lerSocket() {
 		if err != nil {
 			return // socket fechado
 		}
+		e.totalEntrada.Add(1)
 		if e.perdeu() {
+			e.perdidosEntrada.Add(1)
 			continue // perdido na entrada
 		}
 		e.filaEntrada <- pacoteAtrasado{buf[:n], origem, e.quandoLiberar()}
