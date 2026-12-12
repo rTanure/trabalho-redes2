@@ -1,0 +1,147 @@
+# Transferência confiável de arquivos sobre UDP (CSI510 – Redes II)
+
+Cliente e servidor em Go que transferem arquivos sobre UDP. A confiabilidade
+é feita pelo próprio protocolo: números de sequência, ACK, checksum, timeout,
+janela deslizante e **SACK** (Selective Acknowledgment).
+
+## Estrutura
+
+```
+protocolo/pacote.go         formato do pacote (cabeçalho), checksum, enviar/ler
+protocolo/transferencia.go  janela deslizante com SACK (EnviarArquivo / ReceberArquivo)
+protocolo/emulador.go       simulação de perda, latência e jitter (usada pelo servidor)
+servidor/main.go            servidor: login, lista, download, upload
+cliente/main.go             cliente: escolha do servidor (mini-CDN), menu de comandos
+```
+
+## Como compilar e executar
+
+Precisa do Go 1.21 ou mais novo.
+
+```bash
+go build -o bin/servidor ./servidor
+go build -o bin/cliente ./cliente
+```
+
+Servidor (os arquivos disponíveis ficam na pasta `arquivos/`):
+
+```bash
+./bin/servidor -porta 9000 -senha redes -pasta arquivos
+```
+
+Cliente:
+
+```bash
+./bin/cliente -servidores 127.0.0.1:9000 -senha redes
+> lista
+> baixar teste.bin        (salva em downloads/)
+> enviar /caminho/arquivo (envia para a pasta do servidor)
+> sair
+```
+
+Flag opcional (nos dois programas): `-janela N`, o tamanho da janela de envio
+em pacotes (padrão 64). Cada lado usa a sua janela quando é ele que envia.
+
+### Simulação de rede (só no servidor)
+
+| flag      | padrão | significado                                                        |
+|-----------|--------|--------------------------------------------------------------------|
+| `-perda`  | 0      | perda total; metade na entrada e metade na saída (`0.05` = 2,5% + 2,5%) |
+| `-rtt`    | 0      | RTT extra; metade antes de enviar e metade antes de entregar à aplicação |
+| `-jitter` | 0      | variação aleatória do atraso (±jitter/2 em cada sentido)          |
+
+Os pacotes ficam num buffer FIFO pelo tempo do atraso (`protocolo/emulador.go`),
+então o jitter não reordena os pacotes. Como os ACKs são cumulativos, perder ACK
+quase não afeta a transferência: com `-perda 0.05`, os **dados** perdem ~2,5%.
+
+Cenários do enunciado (rodar um de cada vez):
+
+```bash
+./bin/servidor -janela 512 -rtt 25ms                 # cenário 1
+./bin/servidor -janela 512 -rtt 100ms                # cenário 2
+./bin/servidor -janela 512 -rtt 100ms -perda 0.05    # cenário 3
+./bin/servidor -janela 512 -rtt 400ms -perda 0.05    # cenário 4
+```
+
+Com RTT alto, use uma janela maior: a vazão máxima é perto de
+`janela × 1400 bytes / RTT` (ex.: 512 pacotes a 100 ms ≈ 7 MB/s).
+
+Para gerar um arquivo de teste de 80 MB: `head -c 80M /dev/urandom > arquivos/teste80.bin`
+
+## Cabeçalho do protocolo (18 bytes)
+
+| bytes | campo    | descrição                                                    |
+|-------|----------|--------------------------------------------------------------|
+| 0     | Tipo     | tipo da mensagem (tabela abaixo)                             |
+| 1     | NumSack  | quantidade de blocos SACK (só no ACK)                        |
+| 2-3   | Janela   | janela anunciada pelo receptor (pacotes que ainda cabem)     |
+| 4-7   | Seq      | número de sequência do pacote de dados                       |
+| 8-11  | Ack      | ACK cumulativo: próximo pacote esperado                      |
+| 12-13 | Tamanho  | bytes de dados depois do cabeçalho (máx. 1400)               |
+| 14-17 | Checksum | CRC32 do pacote inteiro, calculado com este campo zerado     |
+
+Tipos: `1 LOGIN`, `2 LOGIN_OK`, `3 LISTA`, `4 GET`, `5 PUT`, `6 RESPOSTA`,
+`7 ERRO`, `8 DADOS`, `9 ACK`, `10 PING`, `11 PONG`.
+
+No ACK, o campo de dados leva os blocos SACK: cada bloco tem 8 bytes
+(`Inicio` e `Fim`, 4 bytes cada) e indica que os pacotes `[Inicio, Fim)`
+chegaram fora de ordem.
+
+## Como funciona
+
+### Comandos
+1. O cliente manda `LOGIN` com a senha; o servidor responde `LOGIN_OK` ou `ERRO`.
+   O servidor guarda os endereços autenticados e recusa pedidos dos outros.
+2. Pedidos simples (`LOGIN`, `LISTA`, `PUT`) são reenviados se a resposta
+   não chegar em 1s (até 5 tentativas).
+
+### Transferência (janela deslizante com SACK)
+- O arquivo é dividido em pacotes de 1400 bytes. O **pacote 0** leva os
+  metadados: tamanho do arquivo e o hash SHA-256.
+- O emissor mantém `base` (primeiro pacote não confirmado) e `proximo`
+  (próximo pacote novo). Ele pode ter até `min(janela, janela do receptor)`
+  pacotes em trânsito.
+- O receptor guarda os pacotes fora de ordem e entrega **em ordem**. A cada
+  pacote recebido ele envia um ACK com:
+  - `Ack` = próximo pacote esperado (ACK cumulativo);
+  - blocos **SACK** com os intervalos que já chegaram fora de ordem.
+- Com o SACK, o emissor sabe exatamente quais pacotes faltam e
+  **retransmite só os perdidos** (diferente do Go-Back-N, que reenvia tudo
+  a partir do perdido):
+  - **retransmissão rápida**: se 3 ou mais pacotes depois de um "buraco" já
+    chegaram, o buraco é considerado perdido e é reenviado;
+  - **timeout**: pacote sem confirmação há mais que o RTO é reenviado.
+- **RTT/RTO**: média móvel do tempo entre envio e confirmação
+  (`rtt = 7/8·rtt + 1/8·amostra`, `RTO = 2·rtt`, entre 200 ms e 3 s).
+  Pacotes retransmitidos não entram na medida (algoritmo de Karn).
+- No fim, o receptor calcula o SHA-256 do que recebeu e mostra
+  **hash original** e **hash recebido**.
+
+### Tratamento de erros
+- Pacote com checksum errado ou tamanho inválido → descartado com aviso
+  (o emissor retransmite depois).
+- 10 s sem resposta do outro lado → erro "falha de comunicação".
+- Senha errada, arquivo inexistente e pedido sem login → mensagem `ERRO`.
+- Hash diferente no final → erro "arquivo corrompido".
+
+### Mini-CDN
+Com mais de um servidor em `-servidores`, o cliente manda 3 `PING` para cada
+um, calcula o RTT médio e conecta no de **menor RTT**:
+
+```bash
+./bin/cliente -servidores 10.0.0.5:9000,200.1.2.3:9000
+  10.0.0.5:9000          RTT = 1.2ms
+  200.1.2.3:9000         RTT = 48ms
+Servidor escolhido: 10.0.0.5:9000 (menor RTT: 1.2ms)
+```
+
+É a mesma ideia do mapeamento das CDNs: mandar o cliente para a réplica
+mais próxima (menor atraso).
+
+## Limitações
+- O servidor atende um cliente por vez. Quem chegar durante uma
+  transferência recebe "servidor ocupado".
+- O arquivo inteiro é carregado na memória (suficiente para arquivos de
+  algumas centenas de MB).
+- A janela tem tamanho fixo (não há controle de congestionamento).
+- A senha trafega sem criptografia.
