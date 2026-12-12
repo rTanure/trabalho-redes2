@@ -1,9 +1,9 @@
 // Cliente de arquivos sobre UDP.
 //
-// Uso: go run ./cliente -servidores 127.0.0.1:9000,192.168.0.20:9000 -senha redes
+// Uso: ./bin/cliente -servidores 127.0.0.1:9000,192.168.0.20:9000
 //
 // Se mais de um servidor for informado, o cliente mede o RTT de cada um
-// e conecta no mais rápido (mini-CDN).
+// e conecta no mais rápido (mini-CDN). Depois pede a senha e abre o prompt.
 package main
 
 import (
@@ -18,15 +18,27 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/term"
+
 	"udpft/protocolo"
 )
 
+const ajuda = `Comandos:
+  ls                    lista os arquivos do servidor
+  download <nome>       baixa um arquivo (salva na pasta de downloads)
+  upload <caminho>      envia um arquivo local para o servidor
+  help                  mostra esta ajuda
+  exit                  sai
+(também aceita: lista, baixar, enviar, ajuda, sair)`
+
 func main() {
 	servidores := flag.String("servidores", "127.0.0.1:9000", "lista de servidores separados por vírgula")
-	senha := flag.String("senha", "redes", "senha do servidor")
+	senhaFlag := flag.String("senha", "", "senha (se não informar, o cliente pergunta)")
 	pasta := flag.String("pasta", "downloads", "pasta onde salvar os downloads")
 	flag.IntVar(&protocolo.Janela, "janela", 64, "tamanho da janela de envio (pacotes)")
 	flag.Parse()
+
+	entrada := bufio.NewScanner(os.Stdin)
 
 	// 1) Mini-CDN: escolhe o servidor com menor RTT
 	servidor, err := escolherServidor(strings.Split(*servidores, ","))
@@ -41,22 +53,17 @@ func main() {
 	defer conn.Close()
 	conn.SetReadBuffer(4 * 1024 * 1024) // evita descarte de pacotes em rajadas
 
-	// 2) Login
-	resp, err := requisicao(conn, servidor, protocolo.Pacote{Tipo: protocolo.TipoLogin, Dados: []byte(*senha)})
-	if err != nil {
-		log.Fatal("erro no login: ", err)
+	// 2) Login: pede a senha (até 3 tentativas)
+	if err := login(conn, servidor, *senhaFlag, entrada); err != nil {
+		log.Fatal(err)
 	}
-	if resp.Tipo != protocolo.TipoLoginOK {
-		log.Fatal("login recusado")
-	}
-	fmt.Println("Conectado e autenticado em", servidor)
+	fmt.Println("Conectado em", servidor, "- digite help para ver os comandos")
 
-	// 3) Menu de comandos
-	fmt.Println("Comandos: lista | baixar <nome> | enviar <caminho> | sair")
-	entrada := bufio.NewScanner(os.Stdin)
+	// 3) Prompt de comandos
 	for {
-		fmt.Print("> ")
+		fmt.Printf("%s> ", servidor)
 		if !entrada.Scan() {
+			fmt.Println()
 			return
 		}
 		partes := strings.Fields(entrada.Text())
@@ -66,7 +73,7 @@ func main() {
 		arg := strings.Join(partes[1:], " ")
 
 		switch partes[0] {
-		case "lista":
+		case "ls", "lista":
 			resp, err := requisicao(conn, servidor, protocolo.Pacote{Tipo: protocolo.TipoLista})
 			if err != nil {
 				fmt.Println("erro:", err)
@@ -74,23 +81,62 @@ func main() {
 			}
 			fmt.Print(string(resp.Dados))
 
-		case "baixar":
+		case "download", "baixar":
 			if err := baixar(conn, servidor, arg, *pasta); err != nil {
 				fmt.Println("erro:", err)
 			}
 
-		case "enviar":
+		case "upload", "enviar":
 			if err := enviar(conn, servidor, arg); err != nil {
 				fmt.Println("erro:", err)
 			}
 
-		case "sair":
+		case "help", "ajuda":
+			fmt.Println(ajuda)
+
+		case "exit", "sair", "quit":
 			return
 
 		default:
-			fmt.Println("comando desconhecido")
+			fmt.Println("comando desconhecido:", partes[0], "(digite help)")
 		}
 	}
+}
+
+// login autentica no servidor. Se a senha veio pela flag -senha, tenta só uma vez;
+// senão pergunta a senha até 3 vezes.
+func login(conn *net.UDPConn, servidor *net.UDPAddr, senha string, entrada *bufio.Scanner) error {
+	tentativas := 3
+	if senha != "" {
+		tentativas = 1
+	}
+	for i := 1; i <= tentativas; i++ {
+		if senha == "" || i > 1 {
+			senha = lerSenha(entrada)
+		}
+		resp, err := requisicao(conn, servidor, protocolo.Pacote{Tipo: protocolo.TipoLogin, Dados: []byte(senha)})
+		if resp.Tipo == protocolo.TipoLoginOK {
+			return nil
+		}
+		if resp.Tipo != protocolo.TipoErro {
+			return fmt.Errorf("erro no login: %v", err) // falha de comunicação: não adianta repetir
+		}
+		fmt.Println(err) // ex.: "servidor: senha incorreta"
+	}
+	return errors.New("login recusado")
+}
+
+// lerSenha pede a senha sem mostrar o que é digitado.
+// Se a entrada não for um terminal (ex.: script), lê uma linha normal.
+func lerSenha(entrada *bufio.Scanner) string {
+	fmt.Print("Senha: ")
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		b, _ := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Println()
+		return string(b)
+	}
+	entrada.Scan()
+	return entrada.Text()
 }
 
 // baixar pede um arquivo ao servidor e salva na pasta de downloads.

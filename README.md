@@ -32,12 +32,25 @@ Servidor (os arquivos disponíveis ficam na pasta `arquivos/`):
 Cliente:
 
 ```bash
-./bin/cliente -servidores 127.0.0.1:9000 -senha redes
-> lista
-> baixar teste.bin        (salva em downloads/)
-> enviar /caminho/arquivo (envia para a pasta do servidor)
-> sair
+./bin/cliente -servidores 127.0.0.1:9000
+Senha:                                  (não aparece ao digitar)
+Conectado em 127.0.0.1:9000 - digite help para ver os comandos
+127.0.0.1:9000> ls
+127.0.0.1:9000> download teste.bin      (salva em downloads/)
+127.0.0.1:9000> upload /caminho/arquivo (envia para a pasta do servidor)
+127.0.0.1:9000> exit
 ```
+
+| comando            | apelido   | o que faz                           |
+|--------------------|-----------|-------------------------------------|
+| `ls`               | `lista`   | lista os arquivos do servidor       |
+| `download <nome>`  | `baixar`  | baixa um arquivo                    |
+| `upload <caminho>` | `enviar`  | envia um arquivo local              |
+| `help`             | `ajuda`   | mostra os comandos                  |
+| `exit`             | `sair`    | sai                                 |
+
+A senha errada é pedida de novo (até 3 vezes). Para scripts, a senha pode
+ser passada com `-senha redes`.
 
 Flag opcional (nos dois programas): `-janela N`, o tamanho da janela de envio
 em pacotes (padrão 64). Cada lado usa a sua janela quando é ele que envia.
