@@ -21,6 +21,10 @@ const (
 // Janela é o tamanho da janela de envio (em pacotes). Pode ser mudada por flag.
 var Janela = 64
 
+// Detalhes liga as mensagens extras (hashes, migração, avisos).
+// O cliente desliga com o comando "log off"; o servidor deixa sempre ligado.
+var Detalhes = true
+
 // segmento guarda o estado de cada pacote de dados no emissor.
 type segmento struct {
 	dados     []byte
@@ -53,6 +57,25 @@ func (r Resultado) TaxaPerda() float64 {
 	}
 	return 100 * float64(r.Retransmissoes) / float64(r.Enviados)
 }
+
+// Progresso é o retrato de uma transferência em andamento.
+type Progresso struct {
+	Recebendo      bool          // true = somos o receptor (download no cliente)
+	Feito, Total   int           // bytes confirmados (emissor) ou entregues em ordem (receptor)
+	Tempo          time.Duration // desde o início
+	Pacotes        int           // pacotes de dados enviados (emissor) ou recebidos (receptor)
+	Retransmissoes int           // enviadas (emissor) ou recebidas (receptor)
+	RTT            time.Duration // RTT mais recente
+	RTTMin, RTTMax time.Duration
+	RTTMedio       time.Duration
+	Janela         int  // pacotes em voo (emissor) ou guardados fora de ordem (receptor)
+	Fim            bool // última chamada: a transferência terminou
+}
+
+// AoProgredir, se não for nil, é chamada a cada 200ms durante uma transferência
+// e uma última vez no fim (Fim = true). O cliente usa para desenhar a barra
+// de progresso com as métricas; o servidor deixa nil.
+var AoProgredir func(Progresso)
 
 // EnviarArquivo envia o conteúdo para o destino usando janela deslizante com SACK.
 //
@@ -109,6 +132,20 @@ func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, id uint32, conteudo 
 		rto = min(max(2*rtt, 200*time.Millisecond), 3*time.Second)
 	}
 
+	// progresso monta o retrato atual para AoProgredir
+	progresso := func(fim bool) Progresso {
+		pr := Progresso{
+			Feito: min(int(max(base, 1)-1)*MSS, len(conteudo)), Total: len(conteudo),
+			Tempo: time.Since(inicio), Pacotes: enviados, Retransmissoes: retransmissoes,
+			RTT: rtt, RTTMin: r.RTTMin, RTTMax: r.RTTMax, Janela: int(proximo - base), Fim: fim,
+		}
+		if amostrasRTT > 0 {
+			pr.RTTMedio = somaRTT / time.Duration(amostrasRTT)
+		}
+		return pr
+	}
+	ultimoProgresso := time.Now()
+
 	enviarSegmento := func(seq uint32, ehRetrans bool) {
 		s := segs[seq]
 		Enviar(conn, destino, Pacote{Tipo: TipoDados, ConexaoID: id, Seq: seq, Dados: s.dados})
@@ -133,17 +170,24 @@ func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, id uint32, conteudo 
 		p, origem, err := Ler(conn, 5*time.Millisecond)
 		if err != nil && !EhTimeout(err) {
 			if errors.Is(err, ErrCorrompido) {
-				fmt.Println("aviso:", err)
+				if Detalhes {
+					fmt.Println("aviso:", err)
+				}
 			} else {
 				return r, err
 			}
 		}
 		if err == nil && p.ConexaoID != id {
 			atenderOutroCliente(conn, origem, p)
+		} else if err == nil && p.Tipo == TipoPing {
+			// o receptor mede o RTT durante a transferência
+			Enviar(conn, origem, Pacote{Tipo: TipoPong, ConexaoID: id, Seq: p.Seq})
 		} else if err == nil && p.Tipo == TipoAck {
 			// migração: mesmo ID vindo de outro endereço -> passamos a enviar para lá
 			if !MesmoEndereco(origem, destino) {
-				fmt.Printf("Conexão %08x migrou: %s -> %s\n", id, destino, origem)
+				if Detalhes {
+					fmt.Printf("Conexão %08x migrou: %s -> %s\n", id, destino, origem)
+				}
 				destino = origem
 			}
 			ultimaResposta = time.Now()
@@ -187,6 +231,13 @@ func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, id uint32, conteudo 
 		if time.Since(ultimaResposta) > TempoMaxSemResposta {
 			return r, errors.New("falha de comunicação: o outro lado parou de responder")
 		}
+		if AoProgredir != nil && time.Since(ultimoProgresso) > 200*time.Millisecond {
+			AoProgredir(progresso(false))
+			ultimoProgresso = time.Now()
+		}
+	}
+	if AoProgredir != nil {
+		AoProgredir(progresso(true))
 	}
 
 	r.Bytes = len(conteudo)
@@ -196,6 +247,9 @@ func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, id uint32, conteudo 
 	r.Hash = fmt.Sprintf("%x", hash)
 	if amostrasRTT > 0 {
 		r.RTTMedio = somaRTT / time.Duration(amostrasRTT)
+	}
+	if AoProgredir != nil {
+		return r, nil // quem mostrou o progresso já mostrou o resumo
 	}
 	fmt.Printf("Envio concluído: %d bytes em %.2fs (%.2f MB/s) | pacotes: %d | retransmissões: %d (%.2f%%) | RTT médio: %v (mín %v, máx %v)\n",
 		r.Bytes, r.Duracao.Seconds(), r.Vazao(), r.Enviados, r.Retransmissoes, r.TaxaPerda(),
@@ -236,11 +290,36 @@ func ReceberArquivo(conn *net.UDPConn, origem *net.UDPAddr, id uint32, msgInicia
 	ultimaChegada := time.Now()
 	chegouDados := false
 
+	// métricas do receptor
+	inicio := time.Now()
+	pacotes, retransmissoes := 0, 0
+	var maiorSeq uint32 // maior número de sequência que já chegou
+	var rtt, rttMin, rttMax, somaRTT time.Duration
+	amostrasRTT := 0
+	var numPing uint32          // número do último PING enviado
+	var pingEnviadoEm time.Time // quando ele foi enviado
+	var ultimoPing time.Time
+	ultimoProgresso := time.Now()
+
+	progresso := func(fim bool) Progresso {
+		pr := Progresso{
+			Recebendo: true, Feito: len(conteudo), Total: tamanho, Tempo: time.Since(inicio),
+			Pacotes: pacotes, Retransmissoes: retransmissoes,
+			RTT: rtt, RTTMin: rttMin, RTTMax: rttMax, Janela: len(recebidos), Fim: fim,
+		}
+		if amostrasRTT > 0 {
+			pr.RTTMedio = somaRTT / time.Duration(amostrasRTT)
+		}
+		return pr
+	}
+
 	for total == 0 || esperado < total {
 		p, de, err := Ler(conn, 200*time.Millisecond)
 		if err != nil && !EhTimeout(err) {
 			if errors.Is(err, ErrCorrompido) {
-				fmt.Println("aviso:", err)
+				if Detalhes {
+					fmt.Println("aviso:", err)
+				}
 				continue
 			}
 			return nil, err
@@ -257,15 +336,37 @@ func ReceberArquivo(conn *net.UDPConn, origem *net.UDPAddr, id uint32, msgInicia
 		} else if err == nil {
 			// migração: mesmo ID vindo de outro endereço -> os ACKs vão para lá
 			if !MesmoEndereco(de, origem) {
-				fmt.Printf("Conexão %08x migrou: %s -> %s\n", id, origem, de)
+				if Detalhes {
+					fmt.Printf("Conexão %08x migrou: %s -> %s\n", id, origem, de)
+				}
 				origem = de
 			}
 			ultimaChegada = time.Now()
 			switch p.Tipo {
 			case TipoErro:
 				return nil, errors.New(string(p.Dados))
+			case TipoPong:
+				// resposta do nosso PING: mede o RTT durante a transferência
+				if p.Seq == numPing {
+					rtt = time.Since(pingEnviadoEm)
+					somaRTT += rtt
+					amostrasRTT++
+					if rttMin == 0 || rtt < rttMin {
+						rttMin = rtt
+					}
+					rttMax = max(rttMax, rtt)
+				}
 			case TipoDados:
 				chegouDados = true
+				pacotes++
+				// O receptor não sabe o que o emissor reenviou, mas como a rede não
+				// reordena, um pacote que chega depois de um mais novo (ou repetido)
+				// só pode ser uma retransmissão.
+				_, repetido := recebidos[p.Seq]
+				if p.Seq < esperado || p.Seq < maiorSeq || repetido {
+					retransmissoes++
+				}
+				maiorSeq = max(maiorSeq, p.Seq)
 				// guarda o pacote se ele estiver dentro da janela e for novo
 				if p.Seq >= esperado && p.Seq < esperado+JanelaRecepcao {
 					recebidos[p.Seq] = p.Dados
@@ -300,6 +401,23 @@ func ReceberArquivo(conn *net.UDPConn, origem *net.UDPAddr, id uint32, msgInicia
 		if time.Since(ultimaChegada) > TempoMaxSemResposta {
 			return nil, errors.New("falha de comunicação: o outro lado parou de enviar")
 		}
+
+		if AoProgredir != nil {
+			// um PING por segundo para medir o RTT (o emissor responde no meio da transferência)
+			if chegouDados && time.Since(ultimoPing) > time.Second {
+				numPing++
+				pingEnviadoEm = time.Now()
+				ultimoPing = pingEnviadoEm
+				Enviar(conn, origem, Pacote{Tipo: TipoPing, ConexaoID: id, Seq: numPing})
+			}
+			if time.Since(ultimoProgresso) > 200*time.Millisecond {
+				AoProgredir(progresso(false))
+				ultimoProgresso = time.Now()
+			}
+		}
+	}
+	if AoProgredir != nil {
+		AoProgredir(progresso(true))
 	}
 
 	// Ficamos mais um pouco respondendo, caso nosso último ACK tenha se perdido
@@ -312,6 +430,9 @@ func ReceberArquivo(conn *net.UDPConn, origem *net.UDPAddr, id uint32, msgInicia
 		}
 		if err == nil && p.ConexaoID == id {
 			origem = de
+			if p.Tipo == TipoPong {
+				continue // resposta atrasada do nosso PING
+			}
 			if p.Tipo != TipoDados {
 				break // esse pedido se perde, mas o cliente repete em 1s
 			}
@@ -321,8 +442,10 @@ func ReceberArquivo(conn *net.UDPConn, origem *net.UDPAddr, id uint32, msgInicia
 
 	// Verificação de integridade com SHA-256
 	hashRecebido := fmt.Sprintf("%x", sha256.Sum256(conteudo))
-	fmt.Println("Hash original: ", hashOriginal)
-	fmt.Println("Hash recebido: ", hashRecebido)
+	if Detalhes {
+		fmt.Println("Hash original: ", hashOriginal)
+		fmt.Println("Hash recebido: ", hashRecebido)
+	}
 	if len(conteudo) != tamanho || hashRecebido != hashOriginal {
 		return nil, errors.New("arquivo corrompido: o hash não confere")
 	}
@@ -372,7 +495,7 @@ func lerMetadados(d []byte) (int, string, error) {
 func atenderOutroCliente(conn *net.UDPConn, de *net.UDPAddr, p Pacote) {
 	switch p.Tipo {
 	case TipoPing:
-		Enviar(conn, de, Pacote{Tipo: TipoPong, ConexaoID: p.ConexaoID})
+		Enviar(conn, de, Pacote{Tipo: TipoPong, ConexaoID: p.ConexaoID, Seq: p.Seq})
 	case TipoDados, TipoAck, TipoErro:
 		// restos de uma transferência antiga ou erro: ignora (responder erro com erro daria loop)
 	default:

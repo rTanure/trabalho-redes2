@@ -80,7 +80,7 @@ func tratarPedido(conn *net.UDPConn, cliente *net.UDPAddr, p protocolo.Pacote) {
 	// PING e LOGIN não precisam de autenticação
 	switch p.Tipo {
 	case protocolo.TipoPing:
-		responder(protocolo.Pacote{Tipo: protocolo.TipoPong})
+		responder(protocolo.Pacote{Tipo: protocolo.TipoPong, Seq: p.Seq})
 		return
 	case protocolo.TipoLogin:
 		if string(p.Dados) != senha {

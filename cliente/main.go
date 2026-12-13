@@ -29,6 +29,7 @@ const ajuda = `Comandos:
   download <nome>       baixa um arquivo (salva na pasta de downloads)
   upload <caminho>      envia um arquivo local para o servidor
   migrar                troca a porta local (simula troca de rede; o login continua)
+  log [on|off]          liga/desliga os detalhes (métricas, hashes, RTT dos pedidos)
   help                  mostra esta ajuda
   exit                  sai
 (também aceita: lista, baixar, enviar, ajuda, sair)`
@@ -40,9 +41,12 @@ func main() {
 	senhaFlag := flag.String("senha", "", "senha (se não informar, o cliente pergunta)")
 	pasta := flag.String("pasta", "downloads", "pasta onde salvar os downloads")
 	flag.IntVar(&protocolo.Janela, "janela", 64, "tamanho da janela de envio (pacotes)")
+	flag.BoolVar(&logs, "log", true, "mostrar detalhes (métricas, hashes, RTT dos pedidos); -log=false desliga")
 	flag.Parse()
+	protocolo.Detalhes = logs
 
 	entrada := bufio.NewScanner(os.Stdin)
+	protocolo.AoProgredir = mostrarProgresso // barra de progresso nas transferências
 
 	// 1) Monta a lista de servidores candidatos:
 	//    -url sozinha usa só a lista da URL; -servidores junto soma as duas.
@@ -124,6 +128,25 @@ func main() {
 			conn.Close()
 			conn = novo
 
+		case "log", "logs":
+			switch arg {
+			case "on":
+				logs = true
+			case "off":
+				logs = false
+			case "":
+				logs = !logs // sem argumento: inverte
+			default:
+				fmt.Println("uso: log [on|off]")
+				continue
+			}
+			protocolo.Detalhes = logs
+			if logs {
+				fmt.Println("logs ligados")
+			} else {
+				fmt.Println("logs desligados (use \"log on\" para ver as métricas de novo)")
+			}
+
 		case "help", "ajuda":
 			fmt.Println(ajuda)
 
@@ -150,7 +173,9 @@ func login(conn *net.UDPConn, servidor *net.UDPAddr, senha string, entrada *bufi
 		resp, err := requisicao(conn, servidor, protocolo.Pacote{Tipo: protocolo.TipoLogin, Dados: []byte(senha)})
 		if resp.Tipo == protocolo.TipoLoginOK {
 			protocolo.MeuID = resp.ConexaoID // vai em todo pacote daqui para frente
-			fmt.Printf("Connection ID: %08x\n", protocolo.MeuID)
+			if logs {
+				fmt.Printf("Connection ID: %08x\n", protocolo.MeuID)
+			}
 			return nil
 		}
 		if resp.Tipo != protocolo.TipoErro {
@@ -182,6 +207,7 @@ func baixar(conn *net.UDPConn, servidor *net.UDPAddr, nome, pasta string) error 
 	inicio := time.Now()
 	pedido := protocolo.Pacote{Tipo: protocolo.TipoGet, Dados: []byte(nome)}
 	conteudo, err := protocolo.ReceberArquivo(conn, servidor, protocolo.MeuID, &pedido)
+	terminarBarra()
 	if err != nil {
 		return err
 	}
@@ -208,8 +234,98 @@ func enviar(conn *net.UDPConn, servidor *net.UDPAddr, caminho string) error {
 	if resp.Tipo != protocolo.TipoResposta {
 		return errors.New("servidor recusou o upload")
 	}
-	_, err = protocolo.EnviarArquivo(conn, servidor, protocolo.MeuID, conteudo)
-	return err
+	r, err := protocolo.EnviarArquivo(conn, servidor, protocolo.MeuID, conteudo)
+	terminarBarra()
+	if err != nil {
+		return err
+	}
+	if logs {
+		fmt.Printf("Upload concluído. SHA-256 enviado: %s\n", r.Hash)
+	} else {
+		fmt.Println("Upload concluído.")
+	}
+	return nil
+}
+
+// desenhando diz se a barra de progresso está na tela (para redesenhar por cima).
+var desenhando bool
+
+// logs liga os detalhes na tela (comando "log" ou flag -log).
+// Desligado, a transferência mostra só a barra, sem as linhas de métricas.
+var logs = true
+
+// mostrarProgresso desenha a barra e as métricas da transferência:
+//
+//	[██████████░░░░░░░░░░]  50.0%  15.0/30.0 MB  3.2s
+//	Vazão 4.70 MB/s | RTT 42ms (mín 40ms, médio 42ms, máx 47ms)
+//	Pacotes 11000 | retransmissões 540 (4.91%) | em voo 256
+//
+// É chamada pelo protocolo a cada 200ms. No terminal ela volta o cursor
+// 2 linhas e redesenha; fora do terminal (pipe/arquivo) mostra só o final.
+func mostrarProgresso(p protocolo.Progresso) {
+	terminal := term.IsTerminal(int(os.Stdout.Fd()))
+	if !terminal && !p.Fim {
+		return
+	}
+	limpa := "" // código ANSI que apaga o resto da linha
+	if terminal {
+		limpa = "\033[K"
+		if desenhando && logs {
+			fmt.Print("\033[2A\r") // sobe 2 linhas para redesenhar
+		} else if desenhando {
+			fmt.Print("\r") // só a barra: volta ao começo da linha
+		}
+	}
+
+	fracao := 1.0
+	if p.Total > 0 {
+		fracao = float64(p.Feito) / float64(p.Total)
+	}
+	const largura = 30
+	cheio := int(fracao * largura)
+	barra := strings.Repeat("█", cheio) + strings.Repeat("░", largura-cheio)
+
+	vazao := float64(p.Feito) / p.Tempo.Seconds() / 1e6 // MB/s
+	perda := 0.0
+	if p.Pacotes > 0 {
+		perda = 100 * float64(p.Retransmissoes) / float64(p.Pacotes)
+	}
+	ms := func(d time.Duration) time.Duration { return d.Round(100 * time.Microsecond) }
+
+	retrans, janela := "retransmissões", "em voo"
+	if p.Recebendo {
+		retrans, janela = "retransmissões recebidas", "fora de ordem"
+	}
+
+	fmt.Printf("%s[%s] %5.1f%%  %.1f/%.1f MB  %.1fs", limpa, barra, 100*fracao,
+		float64(p.Feito)/1e6, float64(p.Total)/1e6, p.Tempo.Seconds())
+	desenhando = true
+	if !logs { // logs desligados: só a barra
+		if p.Fim {
+			terminarBarra()
+		}
+		return
+	}
+	fmt.Println()
+	rtt := "medindo..." // ainda não chegou nenhuma amostra
+	if p.RTT > 0 {
+		rtt = fmt.Sprintf("%v (mín %v, médio %v, máx %v)", ms(p.RTT), ms(p.RTTMin), ms(p.RTTMedio), ms(p.RTTMax))
+	}
+	fmt.Printf("%sVazão %.2f MB/s | RTT %s\n", limpa, vazao, rtt)
+	fmt.Printf("%sPacotes %d | %s %d (%.2f%%) | %s %d", limpa,
+		p.Pacotes, retrans, p.Retransmissoes, perda, janela, p.Janela)
+	desenhando = true
+	if p.Fim {
+		terminarBarra()
+	}
+}
+
+// terminarBarra pula a linha depois da barra (se ela estiver na tela).
+func terminarBarra() {
+	if desenhando {
+		fmt.Println()
+		desenhando = false
+	}
 }
 
 // requisicao envia um pedido e espera a resposta.
@@ -217,12 +333,13 @@ func enviar(conn *net.UDPConn, servidor *net.UDPAddr, caminho string) error {
 func requisicao(conn *net.UDPConn, servidor *net.UDPAddr, pedido protocolo.Pacote) (protocolo.Pacote, error) {
 	for tentativa := 1; tentativa <= 5; tentativa++ {
 		protocolo.Enviar(conn, servidor, pedido)
-		limite := time.Now().Add(time.Second)
+		enviadoEm := time.Now()
+		limite := enviadoEm.Add(time.Second)
 
 		for time.Now().Before(limite) {
 			p, de, err := protocolo.Ler(conn, time.Until(limite))
 			if err != nil {
-				if errors.Is(err, protocolo.ErrCorrompido) {
+				if errors.Is(err, protocolo.ErrCorrompido) && logs {
 					fmt.Println("aviso:", err)
 				}
 				continue
@@ -231,9 +348,14 @@ func requisicao(conn *net.UDPConn, servidor *net.UDPAddr, pedido protocolo.Pacot
 				continue
 			}
 			switch p.Tipo {
-			case protocolo.TipoErro:
-				return p, errors.New("servidor: " + string(p.Dados))
-			case protocolo.TipoResposta, protocolo.TipoLoginOK:
+			case protocolo.TipoErro, protocolo.TipoResposta, protocolo.TipoLoginOK:
+				// métrica: tempo de ida e volta do pedido (e quantas tentativas)
+				if logs {
+					fmt.Printf("(resposta em %v, tentativa %d/5)\n", time.Since(enviadoEm).Round(10*time.Microsecond), tentativa)
+				}
+				if p.Tipo == protocolo.TipoErro {
+					return p, errors.New("servidor: " + string(p.Dados))
+				}
 				return p, nil
 			}
 			// outros tipos (ACK/DADOS atrasados) são ignorados
@@ -299,12 +421,16 @@ func escolherServidor(lista []string) (*net.UDPAddr, error) {
 			fmt.Printf("  %-22s endereço inválido\n", s)
 			continue
 		}
-		rtt, err := medirRTT(endereco)
-		if err != nil {
-			fmt.Printf("  %-22s sem resposta\n", endereco)
+		rtt, minimo, maximo, respostas := medirRTT(endereco)
+		if respostas == 0 {
+			fmt.Printf("  %-22s sem resposta (3 pings perdidos)\n", endereco)
 			continue
 		}
-		fmt.Printf("  %-22s RTT = %v\n", endereco, rtt.Round(time.Microsecond))
+		if logs {
+			fmt.Printf("  %-22s RTT = %v (mín %v, máx %v) | %d/3 respostas, perda %.0f%%\n", endereco,
+				rtt.Round(time.Microsecond), minimo.Round(time.Microsecond), maximo.Round(time.Microsecond),
+				respostas, 100*float64(3-respostas)/3)
+		}
 		if melhor == nil || rtt < melhorRTT {
 			melhor, melhorRTT = endereco, rtt
 		}
@@ -316,27 +442,32 @@ func escolherServidor(lista []string) (*net.UDPAddr, error) {
 	return melhor, nil
 }
 
-// medirRTT envia 3 PINGs e devolve a média do tempo até o PONG chegar.
-func medirRTT(servidor *net.UDPAddr) (time.Duration, error) {
+// medirRTT envia 3 PINGs e devolve o RTT médio, mínimo e máximo
+// e quantos PONGs voltaram (respostas = 0: servidor fora do ar).
+func medirRTT(servidor *net.UDPAddr) (media, minimo, maximo time.Duration, respostas int) {
 	conn, err := net.ListenUDP("udp", nil)
 	if err != nil {
-		return 0, err
+		return 0, 0, 0, 0
 	}
 	defer conn.Close()
 
 	var soma time.Duration
-	respostas := 0
 	for i := 0; i < 3; i++ {
 		inicio := time.Now()
 		protocolo.Enviar(conn, servidor, protocolo.Pacote{Tipo: protocolo.TipoPing})
 		p, _, err := protocolo.Ler(conn, time.Second)
 		if err == nil && p.Tipo == protocolo.TipoPong {
-			soma += time.Since(inicio)
+			amostra := time.Since(inicio)
+			soma += amostra
+			if respostas == 0 || amostra < minimo {
+				minimo = amostra
+			}
+			maximo = max(maximo, amostra)
 			respostas++
 		}
 	}
 	if respostas == 0 {
-		return 0, errors.New("sem resposta")
+		return 0, 0, 0, 0
 	}
-	return soma / time.Duration(respostas), nil
+	return soma / time.Duration(respostas), minimo, maximo, respostas
 }

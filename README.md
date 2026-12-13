@@ -47,8 +47,25 @@ Conectado em 127.0.0.1:9000 - digite help para ver os comandos
 | `download <nome>`  | `baixar`  | baixa um arquivo                    |
 | `upload <caminho>` | `enviar`  | envia um arquivo local              |
 | `migrar`           |           | troca a porta local (simula troca de rede); o login continua |
+| `log [on\|off]`    | `logs`    | liga/desliga os detalhes (sem argumento: inverte) |
 | `help`             | `ajuda`   | mostra os comandos                  |
 | `exit`             | `sair`    | sai                                 |
+
+Métricas que o cliente mostra:
+
+- escolha do servidor: RTT médio, mínimo e máximo dos 3 PINGs e quantos voltaram;
+- login, `ls` e pedido de upload: tempo de resposta e número da tentativa;
+- download e upload: barra de progresso atualizada a cada 200 ms e, embaixo,
+  vazão, RTT (atual, mínimo, médio e máximo), pacotes, retransmissões (com %)
+  e pacotes em voo (upload) ou guardados fora de ordem (download).
+  No download o RTT vem de um PING por segundo que o servidor responde no
+  meio da transferência, e as retransmissões são contadas no receptor
+  (pacote que chega depois de um mais novo, ou repetido).
+  Fora de um terminal (saída redirecionada) só aparece o resumo final.
+
+Se a tela ficar poluída, `log off` (ou a flag `-log=false`) esconde os
+detalhes: tempo de resposta dos pedidos, linhas de métricas (fica só a
+barra), hashes, avisos e a tabela de RTT dos servidores. `log on` volta.
 
 A senha errada é pedida de novo (até 3 vezes). Para scripts, a senha pode
 ser passada com `-senha redes`.
