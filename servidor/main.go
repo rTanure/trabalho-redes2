@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
@@ -19,8 +20,10 @@ import (
 var (
 	senha string
 	pasta string
-	// clientes que já fizeram login (chave = "ip:porta")
-	autenticados = map[string]bool{}
+	// clientes que já fizeram login: Connection ID -> último endereço visto.
+	// O cliente é identificado pelo ID, não pelo "ip:porta", então ele pode
+	// trocar de porta ou de IP (NAT, Wi-Fi -> 4G) sem perder o login.
+	autenticados = map[uint32]string{}
 
 	// configuração da simulação de rede (vai também para o CSV)
 	perda      = flag.Float64("perda", 0, "perda simulada (0 a 1), aplicada na entrada e na saída")
@@ -64,37 +67,53 @@ func main() {
 }
 
 func tratarPedido(conn *net.UDPConn, cliente *net.UDPAddr, p protocolo.Pacote) {
+	// toda resposta leva o Connection ID de quem perguntou
+	responder := func(r protocolo.Pacote) {
+		r.ConexaoID = p.ConexaoID
+		protocolo.Enviar(conn, cliente, r)
+	}
 	responderErro := func(msg string) {
 		log.Printf("[%s] erro: %s", cliente, msg)
-		protocolo.Enviar(conn, cliente, protocolo.Pacote{Tipo: protocolo.TipoErro, Dados: []byte(msg)})
+		responder(protocolo.Pacote{Tipo: protocolo.TipoErro, Dados: []byte(msg)})
 	}
 
 	// PING e LOGIN não precisam de autenticação
 	switch p.Tipo {
 	case protocolo.TipoPing:
-		protocolo.Enviar(conn, cliente, protocolo.Pacote{Tipo: protocolo.TipoPong})
+		responder(protocolo.Pacote{Tipo: protocolo.TipoPong})
 		return
 	case protocolo.TipoLogin:
 		if string(p.Dados) != senha {
 			responderErro("senha incorreta")
 			return
 		}
-		autenticados[cliente.String()] = true
-		log.Printf("[%s] login OK", cliente)
-		protocolo.Enviar(conn, cliente, protocolo.Pacote{Tipo: protocolo.TipoLoginOK})
+		// cliente é identificado por um Connection ID sorteado (0 = "sem ID")
+		id := rand.Uint32()
+		for _, existe := autenticados[id]; id == 0 || existe; _, existe = autenticados[id] {
+			id = rand.Uint32()
+		}
+		autenticados[id] = cliente.String()
+		log.Printf("[%s] login OK, Connection ID %08x", cliente, id)
+		protocolo.Enviar(conn, cliente, protocolo.Pacote{Tipo: protocolo.TipoLoginOK, ConexaoID: id})
 		return
 	case protocolo.TipoDados, protocolo.TipoAck:
 		return // restos de uma transferência que já acabou
 	}
 
-	if !autenticados[cliente.String()] {
+	endereco, ok := autenticados[p.ConexaoID]
+	if !ok {
 		responderErro("não autenticado: faça login primeiro")
 		return
+	}
+	// mesmo ID vindo de outro endereço: o cliente migrou (trocou de porta/IP)
+	if endereco != cliente.String() {
+		log.Printf("[%08x] cliente migrou: %s -> %s", p.ConexaoID, endereco, cliente)
+		autenticados[p.ConexaoID] = cliente.String()
 	}
 
 	switch p.Tipo {
 	case protocolo.TipoLista:
-		protocolo.Enviar(conn, cliente, protocolo.Pacote{Tipo: protocolo.TipoResposta, Dados: []byte(listarArquivos())})
+		responder(protocolo.Pacote{Tipo: protocolo.TipoResposta, Dados: []byte(listarArquivos())})
 
 	case protocolo.TipoGet:
 		nome := filepath.Base(string(p.Dados)) // Base evita acessar "../" fora da pasta
@@ -105,7 +124,7 @@ func tratarPedido(conn *net.UDPConn, cliente *net.UDPAddr, p protocolo.Pacote) {
 		}
 		log.Printf("[%s] download de %s (%d bytes)", cliente, nome, len(conteudo))
 		protocolo.ZerarContadoresEmulador()
-		r, err := protocolo.EnviarArquivo(conn, cliente, conteudo)
+		r, err := protocolo.EnviarArquivo(conn, cliente, p.ConexaoID, conteudo)
 		if err != nil {
 			log.Printf("[%s] download falhou: %v", cliente, err)
 			return
@@ -115,8 +134,8 @@ func tratarPedido(conn *net.UDPConn, cliente *net.UDPAddr, p protocolo.Pacote) {
 	case protocolo.TipoPut:
 		nome := filepath.Base(string(p.Dados))
 		log.Printf("[%s] upload de %s", cliente, nome)
-		ok := protocolo.Pacote{Tipo: protocolo.TipoResposta, Dados: []byte("ok")}
-		conteudo, err := protocolo.ReceberArquivo(conn, cliente, &ok)
+		ok := protocolo.Pacote{Tipo: protocolo.TipoResposta, ConexaoID: p.ConexaoID, Dados: []byte("ok")}
+		conteudo, err := protocolo.ReceberArquivo(conn, cliente, p.ConexaoID, &ok)
 		if err != nil {
 			log.Printf("[%s] upload falhou: %v", cliente, err)
 			return

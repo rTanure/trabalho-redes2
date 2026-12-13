@@ -12,7 +12,7 @@ import (
 
 // Tamanhos
 const (
-	TamCabecalho = 18                 // bytes do cabeçalho
+	TamCabecalho = 22                 // bytes do cabeçalho
 	MSS          = 1400               // máximo de bytes de dados por pacote
 	TamMaxPacote = TamCabecalho + MSS // tamanho máximo de um pacote
 )
@@ -34,23 +34,30 @@ const (
 
 // Pacote é a representação de um pacote do nosso protocolo.
 //
-// Formato do cabeçalho (18 bytes, big-endian):
+// Formato do cabeçalho (22 bytes, big-endian):
 //
 //	byte 0      Tipo       tipo da mensagem
 //	byte 1      NumSack    quantidade de blocos SACK no campo de dados (só no ACK)
 //	bytes 2-3   Janela     janela anunciada pelo receptor (em pacotes)
-//	bytes 4-7   Seq        número de sequência do pacote
-//	bytes 8-11  Ack        próximo número de sequência esperado (ACK cumulativo)
-//	bytes 12-13 Tamanho    quantidade de bytes de dados
-//	bytes 14-17 Checksum   CRC32 do pacote inteiro (com este campo zerado)
+//	bytes 4-7   ConexaoID  identifica o cliente (Connection ID, como no QUIC)
+//	bytes 8-11  Seq        número de sequência do pacote
+//	bytes 12-15 Ack        próximo número de sequência esperado (ACK cumulativo)
+//	bytes 16-17 Tamanho    quantidade de bytes de dados
+//	bytes 18-21 Checksum   CRC32 do pacote inteiro (com este campo zerado)
 type Pacote struct {
-	Tipo    uint8
-	NumSack uint8
-	Janela  uint16
-	Seq     uint32
-	Ack     uint32
-	Dados   []byte
+	Tipo      uint8
+	NumSack   uint8
+	Janela    uint16
+	ConexaoID uint32
+	Seq       uint32
+	Ack       uint32
+	Dados     []byte
 }
+
+// MeuID é o Connection ID que o servidor deu para este cliente no login.
+// Enviar coloca ele em todo pacote que ainda não tem ID.
+// No servidor fica 0 (ele responde com o ID de quem perguntou).
+var MeuID uint32
 
 // BlocoSack indica um intervalo de pacotes recebidos fora de ordem: [Inicio, Fim)
 type BlocoSack struct {
@@ -66,14 +73,15 @@ func (p Pacote) Codificar() []byte {
 	b[0] = p.Tipo
 	b[1] = p.NumSack
 	binary.BigEndian.PutUint16(b[2:4], p.Janela)
-	binary.BigEndian.PutUint32(b[4:8], p.Seq)
-	binary.BigEndian.PutUint32(b[8:12], p.Ack)
-	binary.BigEndian.PutUint16(b[12:14], uint16(len(p.Dados)))
+	binary.BigEndian.PutUint32(b[4:8], p.ConexaoID)
+	binary.BigEndian.PutUint32(b[8:12], p.Seq)
+	binary.BigEndian.PutUint32(b[12:16], p.Ack)
+	binary.BigEndian.PutUint16(b[16:18], uint16(len(p.Dados)))
 	copy(b[TamCabecalho:], p.Dados)
 
 	// checksum calculado com o campo checksum ainda zerado
 	soma := crc32.ChecksumIEEE(b)
-	binary.BigEndian.PutUint32(b[14:18], soma)
+	binary.BigEndian.PutUint32(b[18:22], soma)
 	return b
 }
 
@@ -83,16 +91,16 @@ func Decodificar(b []byte) (Pacote, error) {
 	if len(b) < TamCabecalho {
 		return p, ErrCorrompido
 	}
-	tamanho := int(binary.BigEndian.Uint16(b[12:14]))
+	tamanho := int(binary.BigEndian.Uint16(b[16:18]))
 	if TamCabecalho+tamanho != len(b) {
 		return p, ErrCorrompido
 	}
 
 	// confere o checksum: zera o campo e recalcula
-	somaRecebida := binary.BigEndian.Uint32(b[14:18])
+	somaRecebida := binary.BigEndian.Uint32(b[18:22])
 	copia := make([]byte, len(b))
 	copy(copia, b)
-	copia[14], copia[15], copia[16], copia[17] = 0, 0, 0, 0
+	copia[18], copia[19], copia[20], copia[21] = 0, 0, 0, 0
 	if crc32.ChecksumIEEE(copia) != somaRecebida {
 		return p, ErrCorrompido
 	}
@@ -100,8 +108,9 @@ func Decodificar(b []byte) (Pacote, error) {
 	p.Tipo = b[0]
 	p.NumSack = b[1]
 	p.Janela = binary.BigEndian.Uint16(b[2:4])
-	p.Seq = binary.BigEndian.Uint32(b[4:8])
-	p.Ack = binary.BigEndian.Uint32(b[8:12])
+	p.ConexaoID = binary.BigEndian.Uint32(b[4:8])
+	p.Seq = binary.BigEndian.Uint32(b[8:12])
+	p.Ack = binary.BigEndian.Uint32(b[12:16])
 	p.Dados = copia[TamCabecalho:]
 	return p, nil
 }
@@ -131,6 +140,9 @@ func DecodificarSack(dados []byte) []BlocoSack {
 // Enviar manda um pacote para o endereço de destino.
 // Se o emulador de rede estiver ligado neste socket, o pacote passa por ele.
 func Enviar(conn *net.UDPConn, destino *net.UDPAddr, p Pacote) error {
+	if p.ConexaoID == 0 {
+		p.ConexaoID = MeuID
+	}
 	if emu != nil && emu.conn == conn {
 		emu.enviar(p.Codificar(), destino)
 		return nil
@@ -142,6 +154,7 @@ func Enviar(conn *net.UDPConn, destino *net.UDPAddr, p Pacote) error {
 // Ler espera um pacote por no máximo "espera" tempo.
 func Ler(conn *net.UDPConn, espera time.Duration) (Pacote, *net.UDPAddr, error) {
 	if emu != nil && emu.conn == conn {
+		// Emulador de rede já salvou em um bufffer e só está segurando pelo tempo emulado
 		return emu.ler(espera)
 	}
 	buf := make([]byte, TamMaxPacote+100)

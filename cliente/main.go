@@ -28,6 +28,7 @@ const ajuda = `Comandos:
   ls                    lista os arquivos do servidor
   download <nome>       baixa um arquivo (salva na pasta de downloads)
   upload <caminho>      envia um arquivo local para o servidor
+  migrar                troca a porta local (simula troca de rede; o login continua)
   help                  mostra esta ajuda
   exit                  sai
 (também aceita: lista, baixar, enviar, ajuda, sair)`
@@ -67,7 +68,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { conn.Close() }()     // func: fecha o conn atual, mesmo depois de "migrar"
 	conn.SetReadBuffer(4 * 1024 * 1024) // evita descarte de pacotes em rajadas
 
 	// 3) Login: pede a senha (até 3 tentativas)
@@ -108,6 +109,21 @@ func main() {
 				fmt.Println("erro:", err)
 			}
 
+		case "migrar":
+			// Abre um socket novo (porta nova) e fecha o antigo: para o servidor
+			// é como se o cliente tivesse trocado de rede. Como ele nos reconhece
+			// pelo Connection ID, o login continua valendo.
+			novo, err := net.ListenUDP("udp", nil)
+			if err != nil {
+				fmt.Println("erro:", err)
+				continue
+			}
+			novo.SetReadBuffer(4 * 1024 * 1024)
+			fmt.Printf("Porta local trocada: %s -> %s (Connection ID %08x continua o mesmo)\n",
+				conn.LocalAddr(), novo.LocalAddr(), protocolo.MeuID)
+			conn.Close()
+			conn = novo
+
 		case "help", "ajuda":
 			fmt.Println(ajuda)
 
@@ -133,6 +149,8 @@ func login(conn *net.UDPConn, servidor *net.UDPAddr, senha string, entrada *bufi
 		}
 		resp, err := requisicao(conn, servidor, protocolo.Pacote{Tipo: protocolo.TipoLogin, Dados: []byte(senha)})
 		if resp.Tipo == protocolo.TipoLoginOK {
+			protocolo.MeuID = resp.ConexaoID // vai em todo pacote daqui para frente
+			fmt.Printf("Connection ID: %08x\n", protocolo.MeuID)
 			return nil
 		}
 		if resp.Tipo != protocolo.TipoErro {
@@ -163,7 +181,7 @@ func baixar(conn *net.UDPConn, servidor *net.UDPAddr, nome, pasta string) error 
 	}
 	inicio := time.Now()
 	pedido := protocolo.Pacote{Tipo: protocolo.TipoGet, Dados: []byte(nome)}
-	conteudo, err := protocolo.ReceberArquivo(conn, servidor, &pedido)
+	conteudo, err := protocolo.ReceberArquivo(conn, servidor, protocolo.MeuID, &pedido)
 	if err != nil {
 		return err
 	}
@@ -190,7 +208,7 @@ func enviar(conn *net.UDPConn, servidor *net.UDPAddr, caminho string) error {
 	if resp.Tipo != protocolo.TipoResposta {
 		return errors.New("servidor recusou o upload")
 	}
-	_, err = protocolo.EnviarArquivo(conn, servidor, conteudo)
+	_, err = protocolo.EnviarArquivo(conn, servidor, protocolo.MeuID, conteudo)
 	return err
 }
 

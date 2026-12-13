@@ -46,6 +46,7 @@ Conectado em 127.0.0.1:9000 - digite help para ver os comandos
 | `ls`               | `lista`   | lista os arquivos do servidor       |
 | `download <nome>`  | `baixar`  | baixa um arquivo                    |
 | `upload <caminho>` | `enviar`  | envia um arquivo local              |
+| `migrar`           |           | troca a porta local (simula troca de rede); o login continua |
 | `help`             | `ajuda`   | mostra os comandos                  |
 | `exit`             | `sair`    | sai                                 |
 
@@ -80,17 +81,18 @@ Com RTT alto, use uma janela maior: a vazão máxima é perto de
 
 Para gerar um arquivo de teste de 80 MB: `head -c 80M /dev/urandom > arquivos/teste80.bin`
 
-## Cabeçalho do protocolo (18 bytes)
+## Cabeçalho do protocolo (22 bytes)
 
 | bytes | campo    | descrição                                                    |
 |-------|----------|--------------------------------------------------------------|
 | 0     | Tipo     | tipo da mensagem (tabela abaixo)                             |
 | 1     | NumSack  | quantidade de blocos SACK (só no ACK)                        |
 | 2-3   | Janela   | janela anunciada pelo receptor (pacotes que ainda cabem)     |
-| 4-7   | Seq      | número de sequência do pacote de dados                       |
-| 8-11  | Ack      | ACK cumulativo: próximo pacote esperado                      |
-| 12-13 | Tamanho  | bytes de dados depois do cabeçalho (máx. 1400)               |
-| 14-17 | Checksum | CRC32 do pacote inteiro, calculado com este campo zerado     |
+| 4-7   | ConexaoID| Connection ID do cliente, dado pelo servidor no login        |
+| 8-11  | Seq      | número de sequência do pacote de dados                       |
+| 12-15 | Ack      | ACK cumulativo: próximo pacote esperado                      |
+| 16-17 | Tamanho  | bytes de dados depois do cabeçalho (máx. 1400)               |
+| 18-21 | Checksum | CRC32 do pacote inteiro, calculado com este campo zerado     |
 
 Tipos: `1 LOGIN`, `2 LOGIN_OK`, `3 LISTA`, `4 GET`, `5 PUT`, `6 RESPOSTA`,
 `7 ERRO`, `8 DADOS`, `9 ACK`, `10 PING`, `11 PONG`.
@@ -165,6 +167,31 @@ Para isso, o domínio precisa ter um registro A para o IP de cada servidor
 Teste local: `-url localhost` (o nome resolve para 127.0.0.1 e ::1).
 Se `-servidores` também for informado, as duas listas são somadas.
 
+## Connection ID e migração de conexão (como no QUIC)
+
+No login, o servidor sorteia um **Connection ID** de 32 bits e devolve no
+LOGIN_OK. O cliente coloca esse ID em todo pacote, e o servidor reconhece o
+cliente pelo ID, não pelo `ip:porta`. Assim o cliente pode trocar de porta ou
+de IP (NAT que expirou a entrada, Wi-Fi -> 4G) sem perder o login nem a
+transferência em andamento:
+
+- entre comandos: o servidor vê o mesmo ID vindo de outro endereço, registra
+  `cliente migrou: A -> B` e passa a responder no endereço novo;
+- no meio de uma transferência: o emissor segue o endereço de onde vêm os ACKs
+  com o ID certo (`Conexão XXXX migrou: A -> B`). O receptor repete o último
+  ACK a cada 200 ms parado, então o emissor sempre descobre o endereço novo.
+
+Para demonstrar:
+
+- comando `migrar` no cliente: fecha o socket e abre outro (porta nova);
+- NAT de teste, que troca a porta externa a cada N segundos no meio de um
+  download (fica em `experimentos/nat`, fora do repositório):
+  ```bash
+  ./bin/servidor -porta 9000 -rtt 40ms -janela 256
+  go run ./experimentos/nat -escuta :9100 -servidor 127.0.0.1:9000 -trocar 1s
+  ./bin/cliente -servidores 127.0.0.1:9100     # cliente passa pelo "NAT"
+  ```
+
 ## Limitações
 - O servidor atende um cliente por vez. Quem chegar durante uma
   transferência recebe "servidor ocupado".
@@ -172,3 +199,5 @@ Se `-servidores` também for informado, as duas listas são somadas.
   algumas centenas de MB).
 - A janela tem tamanho fixo (não há controle de congestionamento).
 - A senha trafega sem criptografia.
+- O Connection ID também viaja em texto puro: quem capturar o tráfego pode
+  copiá-lo (no QUIC isso não acontece porque o pacote é criptografado).

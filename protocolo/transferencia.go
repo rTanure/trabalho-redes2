@@ -58,7 +58,10 @@ func (r Resultado) TaxaPerda() float64 {
 //
 // O segmento 0 leva os metadados: "tamanho\nhash-sha256".
 // Os segmentos 1..N levam o arquivo em pedaços de MSS bytes.
-func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, conteudo []byte) (Resultado, error) {
+//
+// id é o Connection ID da conversa: o outro lado é reconhecido por ele,
+// não pelo endereço. Se o endereço mudar (NAT, troca de rede), seguimos o novo.
+func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, id uint32, conteudo []byte) (Resultado, error) {
 	var r Resultado
 	hash := sha256.Sum256(conteudo)
 	meta := fmt.Sprintf("%d\n%x", len(conteudo), hash)
@@ -108,7 +111,7 @@ func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, conteudo []byte) (Re
 
 	enviarSegmento := func(seq uint32, ehRetrans bool) {
 		s := segs[seq]
-		Enviar(conn, destino, Pacote{Tipo: TipoDados, Seq: seq, Dados: s.dados})
+		Enviar(conn, destino, Pacote{Tipo: TipoDados, ConexaoID: id, Seq: seq, Dados: s.dados})
 		s.enviadoEm = time.Now()
 		enviados++
 		if ehRetrans {
@@ -135,9 +138,14 @@ func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, conteudo []byte) (Re
 				return r, err
 			}
 		}
-		if err == nil && !MesmoEndereco(origem, destino) {
+		if err == nil && p.ConexaoID != id {
 			atenderOutroCliente(conn, origem, p)
 		} else if err == nil && p.Tipo == TipoAck {
+			// migração: mesmo ID vindo de outro endereço -> passamos a enviar para lá
+			if !MesmoEndereco(origem, destino) {
+				fmt.Printf("Conexão %08x migrou: %s -> %s\n", id, destino, origem)
+				destino = origem
+			}
 			ultimaResposta = time.Now()
 			janelaReceptor = uint32(p.Janela)
 
@@ -200,7 +208,8 @@ func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, conteudo []byte) (Re
 // msgInicial é reenviada a cada 1s enquanto nenhum dado chega
 // (ex.: o pedido GET do cliente, ou o "ok" do servidor no PUT),
 // assim se ela se perder o outro lado acaba recebendo.
-func ReceberArquivo(conn *net.UDPConn, origem *net.UDPAddr, msgInicial *Pacote) ([]byte, error) {
+// id é o Connection ID da conversa (veja EnviarArquivo).
+func ReceberArquivo(conn *net.UDPConn, origem *net.UDPAddr, id uint32, msgInicial *Pacote) ([]byte, error) {
 	recebidos := map[uint32][]byte{} // pacotes que chegaram fora de ordem
 	var esperado uint32              // próximo pacote que queremos (em ordem)
 	var total uint32                 // total de pacotes (0 = ainda não sabemos)
@@ -211,11 +220,12 @@ func ReceberArquivo(conn *net.UDPConn, origem *net.UDPAddr, msgInicial *Pacote) 
 	enviarAck := func() {
 		blocos := montarBlocosSack(recebidos)
 		Enviar(conn, origem, Pacote{
-			Tipo:    TipoAck,
-			Ack:     esperado,
-			Janela:  uint16(JanelaRecepcao - len(recebidos)),
-			NumSack: uint8(len(blocos)),
-			Dados:   CodificarSack(blocos),
+			Tipo:      TipoAck,
+			ConexaoID: id,
+			Ack:       esperado,
+			Janela:    uint16(JanelaRecepcao - len(recebidos)),
+			NumSack:   uint8(len(blocos)),
+			Dados:     CodificarSack(blocos),
 		})
 	}
 
@@ -236,9 +246,20 @@ func ReceberArquivo(conn *net.UDPConn, origem *net.UDPAddr, msgInicial *Pacote) 
 			return nil, err
 		}
 
-		if err == nil && !MesmoEndereco(de, origem) {
+		// 200ms sem nada chegar: repete o último ACK. Se o nosso endereço mudou
+		// (NAT trocou a porta), é esse ACK que avisa o emissor do endereço novo.
+		if err != nil && chegouDados {
+			enviarAck()
+		}
+
+		if err == nil && p.ConexaoID != id {
 			atenderOutroCliente(conn, de, p)
 		} else if err == nil {
+			// migração: mesmo ID vindo de outro endereço -> os ACKs vão para lá
+			if !MesmoEndereco(de, origem) {
+				fmt.Printf("Conexão %08x migrou: %s -> %s\n", id, origem, de)
+				origem = de
+			}
 			ultimaChegada = time.Now()
 			switch p.Tipo {
 			case TipoErro:
@@ -289,7 +310,8 @@ func ReceberArquivo(conn *net.UDPConn, origem *net.UDPAddr, msgInicial *Pacote) 
 		if err != nil && EhTimeout(err) {
 			break
 		}
-		if err == nil && MesmoEndereco(de, origem) {
+		if err == nil && p.ConexaoID == id {
+			origem = de
 			if p.Tipo != TipoDados {
 				break // esse pedido se perde, mas o cliente repete em 1s
 			}
@@ -350,10 +372,10 @@ func lerMetadados(d []byte) (int, string, error) {
 func atenderOutroCliente(conn *net.UDPConn, de *net.UDPAddr, p Pacote) {
 	switch p.Tipo {
 	case TipoPing:
-		Enviar(conn, de, Pacote{Tipo: TipoPong})
-	case TipoDados, TipoAck:
-		// restos de uma transferência antiga: ignora
+		Enviar(conn, de, Pacote{Tipo: TipoPong, ConexaoID: p.ConexaoID})
+	case TipoDados, TipoAck, TipoErro:
+		// restos de uma transferência antiga ou erro: ignora (responder erro com erro daria loop)
 	default:
-		Enviar(conn, de, Pacote{Tipo: TipoErro, Dados: []byte("servidor ocupado, tente novamente")})
+		Enviar(conn, de, Pacote{Tipo: TipoErro, ConexaoID: p.ConexaoID, Dados: []byte("servidor ocupado, tente novamente")})
 	}
 }
