@@ -30,6 +30,7 @@ var (
 	rtt        = flag.Duration("rtt", 0, "RTT extra simulado (ex.: 100ms), metade em cada sentido")
 	jitter     = flag.Duration("jitter", 0, "variação aleatória do atraso (ex.: 10ms)")
 	arquivoCSV = flag.String("csv", "", "arquivo CSV onde salvar as medidas de cada download")
+	web        = flag.String("web", "", "endereço do dashboard web (ex.: :8080); vazio = desligado")
 )
 
 func main() {
@@ -52,6 +53,9 @@ func main() {
 	// simulação de rede ruim (só no servidor), usada nos testes
 	protocolo.IniciarEmulador(conn, *perda, *rtt, *jitter)
 	log.Printf("Servidor ouvindo na porta %d, pasta %q", *porta, pasta)
+	if *web != "" {
+		iniciarDashboard(*web, *porta) // ponto extra: página com as métricas
+	}
 
 	for {
 		// espera (1 hora por vez) um pedido de algum cliente
@@ -94,6 +98,7 @@ func tratarPedido(conn *net.UDPConn, cliente *net.UDPAddr, p protocolo.Pacote) {
 		}
 		autenticados[id] = cliente.String()
 		log.Printf("[%s] login OK, Connection ID %08x", cliente, id)
+		atualizarClientes()
 		protocolo.Enviar(conn, cliente, protocolo.Pacote{Tipo: protocolo.TipoLoginOK, ConexaoID: id})
 		return
 	case protocolo.TipoDados, protocolo.TipoAck:
@@ -109,6 +114,7 @@ func tratarPedido(conn *net.UDPConn, cliente *net.UDPAddr, p protocolo.Pacote) {
 	if endereco != cliente.String() {
 		log.Printf("[%08x] cliente migrou: %s -> %s", p.ConexaoID, endereco, cliente)
 		autenticados[p.ConexaoID] = cliente.String()
+		atualizarClientes()
 	}
 
 	switch p.Tipo {
@@ -124,18 +130,26 @@ func tratarPedido(conn *net.UDPConn, cliente *net.UDPAddr, p protocolo.Pacote) {
 		}
 		log.Printf("[%s] download de %s (%d bytes)", cliente, nome, len(conteudo))
 		protocolo.ZerarContadoresEmulador()
+		comecarTransferencia("download", nome, p.ConexaoID, len(conteudo))
 		r, err := protocolo.EnviarArquivo(conn, cliente, p.ConexaoID, conteudo)
+		terminarTransferencia(err)
 		if err != nil {
 			log.Printf("[%s] download falhou: %v", cliente, err)
 			return
 		}
+		log.Printf("[%s] download concluído: %d bytes em %.2fs (%.2f MB/s) | pacotes: %d | retransmissões: %d (%.2f%%) | RTT médio: %v (mín %v, máx %v)",
+			cliente, r.Bytes, r.Duracao.Seconds(), r.Vazao(), r.Enviados, r.Retransmissoes, r.TaxaPerda(),
+			r.RTTMedio.Round(time.Millisecond), r.RTTMin.Round(time.Millisecond), r.RTTMax.Round(time.Millisecond))
 		salvarCSV(nome, r)
 
 	case protocolo.TipoPut:
 		nome := filepath.Base(string(p.Dados))
 		log.Printf("[%s] upload de %s", cliente, nome)
 		ok := protocolo.Pacote{Tipo: protocolo.TipoResposta, ConexaoID: p.ConexaoID, Dados: []byte("ok")}
+		protocolo.ZerarContadoresEmulador()
+		comecarTransferencia("upload", nome, p.ConexaoID, 0)
 		conteudo, err := protocolo.ReceberArquivo(conn, cliente, p.ConexaoID, &ok)
+		terminarTransferencia(err)
 		if err != nil {
 			log.Printf("[%s] upload falhou: %v", cliente, err)
 			return

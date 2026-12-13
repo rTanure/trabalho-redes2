@@ -184,6 +184,31 @@ Para isso, o domínio precisa ter um registro A para o IP de cada servidor
 Teste local: `-url localhost` (o nome resolve para 127.0.0.1 e ::1).
 Se `-servidores` também for informado, as duas listas são somadas.
 
+## Dashboard web (ponto extra)
+
+Com a flag `-web`, o servidor também abre uma página HTTP com as métricas,
+atualizada a cada segundo:
+
+```bash
+./bin/servidor -porta 9000 -web :8080     # abra http://localhost:8080
+```
+
+A página mostra o que o enunciado pede (RTT, throughput, perdas,
+retransmissões e janela atual), medido pelo protocolo e não a configuração:
+
+- RTT: pelos ACKs no download e pelo PING do receptor no upload;
+- perdas: pacotes descartados de verdade, contados na saída e na entrada
+  (com o emulador ligado); sem emulador, estimadas pelas retransmissões;
+- janela atual: no download, pacotes em voo / limite (menor valor entre a
+  janela do servidor e a anunciada pelo cliente); no upload, a janela que o
+  servidor anuncia e os pacotes guardados fora de ordem.
+
+Também mostra os clientes logados (Connection ID, endereço e RTT medido) e
+as últimas 20 transferências.
+Fica em `servidor/dashboard.go`: o servidor guarda o estado numa variável
+protegida por mutex e a página busca `/dados` (JSON) a cada segundo.
+Sem `-web`, nada muda.
+
 ## Connection ID e migração de conexão (como no QUIC)
 
 No login, o servidor sorteia um **Connection ID** de 32 bits e devolve no

@@ -69,6 +69,7 @@ type Progresso struct {
 	RTTMin, RTTMax time.Duration
 	RTTMedio       time.Duration
 	Janela         int  // pacotes em voo (emissor) ou guardados fora de ordem (receptor)
+	JanelaAnuncio  int  // janela anunciada pelo receptor (quantos pacotes ainda cabem nele)
 	Fim            bool // última chamada: a transferência terminou
 }
 
@@ -138,6 +139,7 @@ func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, id uint32, conteudo 
 			Feito: min(int(max(base, 1)-1)*MSS, len(conteudo)), Total: len(conteudo),
 			Tempo: time.Since(inicio), Pacotes: enviados, Retransmissoes: retransmissoes,
 			RTT: rtt, RTTMin: r.RTTMin, RTTMax: r.RTTMax, Janela: int(proximo - base), Fim: fim,
+			JanelaAnuncio: int(janelaReceptor),
 		}
 		if amostrasRTT > 0 {
 			pr.RTTMedio = somaRTT / time.Duration(amostrasRTT)
@@ -248,12 +250,7 @@ func EnviarArquivo(conn *net.UDPConn, destino *net.UDPAddr, id uint32, conteudo 
 	if amostrasRTT > 0 {
 		r.RTTMedio = somaRTT / time.Duration(amostrasRTT)
 	}
-	if AoProgredir != nil {
-		return r, nil // quem mostrou o progresso já mostrou o resumo
-	}
-	fmt.Printf("Envio concluído: %d bytes em %.2fs (%.2f MB/s) | pacotes: %d | retransmissões: %d (%.2f%%) | RTT médio: %v (mín %v, máx %v)\n",
-		r.Bytes, r.Duracao.Seconds(), r.Vazao(), r.Enviados, r.Retransmissoes, r.TaxaPerda(),
-		r.RTTMedio.Round(time.Millisecond), r.RTTMin.Round(time.Millisecond), r.RTTMax.Round(time.Millisecond))
+	// quem chamou decide como mostrar o resultado (o cliente na barra, o servidor no log)
 	return r, nil
 }
 
@@ -306,6 +303,7 @@ func ReceberArquivo(conn *net.UDPConn, origem *net.UDPAddr, id uint32, msgInicia
 			Recebendo: true, Feito: len(conteudo), Total: tamanho, Tempo: time.Since(inicio),
 			Pacotes: pacotes, Retransmissoes: retransmissoes,
 			RTT: rtt, RTTMin: rttMin, RTTMax: rttMax, Janela: len(recebidos), Fim: fim,
+			JanelaAnuncio: JanelaRecepcao - len(recebidos),
 		}
 		if amostrasRTT > 0 {
 			pr.RTTMedio = somaRTT / time.Duration(amostrasRTT)
