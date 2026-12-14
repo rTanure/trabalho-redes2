@@ -170,18 +170,32 @@ Servidor escolhido: 10.0.0.5:9000 (menor RTT: 1.2ms)
 mais próxima (menor atraso).
 
 **Servidores pelo DNS.** Em vez de digitar os endereços, o cliente pode
-consultar um nome DNS. Cada registro A/AAAA do nome é um servidor, como no
-mapeamento das CDNs:
+consultar um nome DNS, como no mapeamento das CDNs. Ele tenta dois tipos de
+registro, nesta ordem:
+
+1. **SRV `_rft._udp.<nome>`**: cada registro traz o nome do servidor **e a
+   porta** (além de prioridade e peso). Assim, cada servidor pode usar uma
+   porta diferente.
+2. **A/AAAA de `<nome>`** (se não houver SRV): cada IP do nome é um
+   servidor, todos na porta de `-porta`.
 
 ```bash
-./bin/cliente -url servidores.meugrupo.com            # porta 9000 (padrão)
+./bin/cliente -url meugrupo.com                       # usa o SRV _rft._udp.meugrupo.com
+./bin/cliente -url servidores.meugrupo.com            # sem SRV: IPs do nome, porta 9000 (padrão)
 ./bin/cliente -url servidores.meugrupo.com -porta 9100
-./bin/cliente -url servidores.meugrupo.com:9100       # mesma coisa
 ```
 
-Para isso, o domínio precisa ter um registro A para o IP de cada servidor
-(ex.: no painel DNS do domínio, dois registros A com o mesmo nome).
-Teste local: `-url localhost` (o nome resolve para 127.0.0.1 e ::1).
+Exemplo de registros (prioridade, peso, porta, alvo):
+
+```
+srv1.meugrupo.com.        60 IN A    203.0.113.10
+srv2.meugrupo.com.        60 IN A    198.51.100.20
+_rft._udp.meugrupo.com.   60 IN SRV  10 10 9000 srv1.meugrupo.com.
+_rft._udp.meugrupo.com.   60 IN SRV  10 10 9001 srv2.meugrupo.com.
+```
+
+Para conferir: `dig +short SRV _rft._udp.meugrupo.com`.
+Teste local: `-url localhost` (sem SRV; resolve para 127.0.0.1 e ::1).
 Se `-servidores` também for informado, as duas listas são somadas.
 
 ## Dashboard web (ponto extra)

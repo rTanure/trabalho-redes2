@@ -36,8 +36,8 @@ const ajuda = `Comandos:
 
 func main() {
 	servidores := flag.String("servidores", "127.0.0.1:9000", "lista de servidores separados por vírgula")
-	url := flag.String("url", "", "nome DNS dos servidores (ex.: servidores.grupo.com); usa todos os IPs do nome")
-	porta := flag.Int("porta", 9000, "porta UDP dos servidores encontrados pelo DNS")
+	url := flag.String("url", "", "nome DNS dos servidores (ex.: servidores.grupo.com); consulta o SRV _rft._udp.<nome> ou, sem ele, os IPs (A/AAAA) do nome")
+	porta := flag.Int("porta", 9000, "porta UDP usada quando o DNS não tem registro SRV")
 	senhaFlag := flag.String("senha", "", "senha (se não informar, o cliente pergunta)")
 	pasta := flag.String("pasta", "downloads", "pasta onde salvar os downloads")
 	flag.IntVar(&protocolo.Janela, "janela", 64, "tamanho da janela de envio (pacotes)")
@@ -365,7 +365,9 @@ func requisicao(conn *net.UDPConn, servidor *net.UDPAddr, pedido protocolo.Pacot
 	return protocolo.Pacote{}, errors.New("falha de comunicação: servidor não respondeu")
 }
 
-// buscarServidores consulta o DNS e devolve um "ip:porta" para cada IP do nome.
+// buscarServidores consulta o DNS e devolve um "ip:porta" para cada servidor.
+// Primeiro tenta o registro SRV _rft._udp.<nome> (que já traz a porta);
+// se não existir, usa os registros A/AAAA do nome com a porta da flag.
 //
 // Um nome DNS pode ter vários registros A/AAAA, um para cada servidor.
 // É assim que as CDNs fazem o mapeamento: o DNS diz quais réplicas existem
@@ -385,7 +387,31 @@ func buscarServidores(nome string, porta int) ([]string, error) {
 		host, portaTxt = nome, strconv.Itoa(porta)
 	}
 
-	ips, err := net.LookupHost(host) // consulta DNS (registros A e AAAA)
+	// 1º tenta o registro SRV (_rft._udp.nome): ele traz o servidor E a porta,
+	// então cada servidor pode usar uma porta diferente.
+	_, registros, err := net.LookupSRV("rft", "udp", host)
+	if err == nil && len(registros) > 0 {
+		var lista []string
+		for _, r := range registros {
+			alvo := strings.TrimSuffix(r.Target, ".")
+			ips, err := net.LookupHost(alvo) // o alvo do SRV é um nome; resolve o IP dele
+			if err != nil {
+				fmt.Printf("DNS SRV: não achei o IP de %s: %v\n", alvo, err)
+				continue
+			}
+			for _, ip := range ips {
+				lista = append(lista, net.JoinHostPort(ip, strconv.Itoa(int(r.Port))))
+			}
+			fmt.Printf("DNS SRV _rft._udp.%s -> %s porta %d (prioridade %d, peso %d) = %s\n",
+				host, alvo, r.Port, r.Priority, r.Weight, strings.Join(ips, ", "))
+		}
+		if len(lista) > 0 {
+			return lista, nil
+		}
+	}
+
+	// sem SRV: usa os registros A e AAAA do nome, todos com a mesma porta
+	ips, err := net.LookupHost(host)
 	if err != nil {
 		return nil, fmt.Errorf("falha na consulta DNS de %s: %v", host, err)
 	}
